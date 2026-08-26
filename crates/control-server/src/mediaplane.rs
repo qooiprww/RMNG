@@ -334,12 +334,22 @@ pub fn spawn(app: App, init: MediaInit) {
     // input reader below.
     let termplane =
         Arc::new(crate::termplane::TermPlane::new(app.clone(), viewers.clone(), rt_handle.clone()));
+    // The clipboard fan-out gets its own thread, shared by every socket reader below: it can
+    // wait seconds on a clone that has stopped reading, and no reader can afford that (see
+    // [`ClipBroker`]).
+    let clips = ClipBroker::start(handle.clone(), viewers.clone());
 
     // Port 1 TCP: viewers + their input. Each viewer gets a bounded channel + a writer
     // thread; producers only `try_send`, so a slow viewer never blocks the encoders.
     {
-        let (viewers, handle, app, encoders, termplane) =
-            (viewers.clone(), handle.clone(), app.clone(), encoders.clone(), termplane.clone());
+        let (viewers, handle, app, encoders, termplane, clips) = (
+            viewers.clone(),
+            handle.clone(),
+            app.clone(),
+            encoders.clone(),
+            termplane.clone(),
+            clips.clone(),
+        );
         std::thread::spawn(move || match TcpListener::bind(("0.0.0.0", video_port)) {
             Ok(l) => {
                 tracing::info!("port 1 (video) listening on 0.0.0.0:{video_port}");
@@ -395,10 +405,10 @@ pub fn spawn(app: App, init: MediaInit) {
                     termplane.on_viewers_changed();
 
                     // Reader thread owns teardown.
-                    let (handle, app, viewers, termplane) =
-                        (handle.clone(), app.clone(), viewers.clone(), termplane.clone());
+                    let (handle, app, viewers, termplane, clips) =
+                        (handle.clone(), app.clone(), viewers.clone(), termplane.clone(), clips.clone());
                     std::thread::spawn(move || {
-                        read_viewer_input(read_half, handle, app, viewers, termplane, id)
+                        read_viewer_input(read_half, handle, app, viewers, termplane, clips, id)
                     });
                 }
             }
@@ -513,9 +523,17 @@ pub fn spawn(app: App, init: MediaInit) {
         loop {
             match listener.accept() {
                 Ok(conn) => {
-                    let (handle, app, encoders, viewers, last_sel) =
-                        (handle.clone(), app.clone(), encoders.clone(), viewers.clone(), last_sel.clone());
-                    std::thread::spawn(move || serve_clone(conn, handle, app, encoders, viewers, last_sel));
+                    let (handle, app, encoders, viewers, clips, last_sel) = (
+                        handle.clone(),
+                        app.clone(),
+                        encoders.clone(),
+                        viewers.clone(),
+                        clips.clone(),
+                        last_sel.clone(),
+                    );
+                    std::thread::spawn(move || {
+                        serve_clone(conn, handle, app, encoders, viewers, clips, last_sel)
+                    });
                 }
                 Err(e) => {
                     tracing::error!("clone accept failed: {e}");
@@ -706,6 +724,92 @@ fn broker_data(handle: &MediaHandle, viewers: &Viewers, data: ClipboardData) {
     );
     for r in requesters {
         send_clip_to(handle, viewers, &r, ClipboardMsg::Data(data.clone()));
+    }
+}
+
+/// One clipboard message on its way to the broker, tagged with the source that sent it.
+enum ClipJob {
+    Offer(ClipboardOffer, String),
+    Request(ClipboardRequest, String),
+    Data(ClipboardData),
+}
+
+impl ClipJob {
+    /// Just enough to identify a dropped message in the log.
+    fn what(&self) -> String {
+        match self {
+            ClipJob::Offer(o, src) => format!("offer serial={} from {src:?}", o.serial),
+            ClipJob::Request(r, src) => {
+                format!("request serial={} mime={} from {src:?}", r.serial, r.mime_type)
+            }
+            ClipJob::Data(d) => {
+                format!("data serial={} mime={} ({} bytes)", d.serial, d.mime_type, d.bytes.len())
+            }
+        }
+    }
+}
+
+/// How many clipboard messages may be in flight to the broker before new ones are dropped.
+///
+/// Clipboard traffic is human-paced: one copy, one paste. A queue deeper than a handful only
+/// means the broker is already stuck on a destination that is not draining, and a message that
+/// waits behind a 10-second stall is worthless by the time it lands. Small also bounds the
+/// memory: a queued message can be as large as the reader's `MAX_MESSAGE_BYTES` ceiling.
+const CLIP_CHAN_CAP: usize = 8;
+
+/// The clipboard fan-out, moved off the socket readers onto a thread of its own.
+///
+/// Why it exists: [`read_viewer_input`] is the SOLE reader of a viewer's socket, and it used to
+/// run [`broker_offer`]/[`broker_request`]/[`broker_data`] inline. Those fan out to every other
+/// clone and viewer, and [`Conn::send`] waits up to `CHUNKED_SEND_TIMEOUT` (10 s) *per
+/// destination* once a payload chunks — a paused clone keeps its socket open and never drains
+/// it. One pasted image therefore stopped the reader for 10 s × the number of stalled clones,
+/// which is the operator losing every keystroke and click while video kept streaming (observed
+/// live as a viewer→server Send-Q frozen for 30+ s against Recv-Q 0).
+///
+/// Submitting is a non-blocking `try_send`, so no reader can ever wait on a clipboard peer
+/// again. The clone readers submit here too: that thread also owns the frame `Ack` a paused
+/// clone's flow-control gate depends on, so blocking it is just as expensive.
+///
+/// One thread, not one per message: the broker's own state (`offer`, `pending`) is only
+/// consistent if `Offer` → `Request` → `Data` are applied in the order they arrived.
+struct ClipBroker {
+    tx: SyncSender<ClipJob>,
+}
+
+impl ClipBroker {
+    /// Start the broker thread. It ends when the last `ClipBroker` is dropped and the channel
+    /// disconnects — in the server that is process lifetime.
+    fn start(handle: Arc<MediaHandle>, viewers: Viewers) -> Arc<ClipBroker> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ClipJob>(CLIP_CHAN_CAP);
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                match job {
+                    ClipJob::Offer(o, src) => broker_offer(&handle, &viewers, o, &src),
+                    ClipJob::Request(r, src) => broker_request(&handle, &viewers, r, &src),
+                    ClipJob::Data(d) => broker_data(&handle, &viewers, d),
+                }
+            }
+        });
+        Arc::new(ClipBroker { tx })
+    }
+
+    /// Hand a message to the broker and return at once. A full queue drops it, loudly: the
+    /// clipboard is best-effort, and a failed paste costs one retry — wedging the reader costs
+    /// the operator control of the desktop.
+    fn submit(&self, job: ClipJob) {
+        use std::sync::mpsc::TrySendError;
+        match self.tx.try_send(job) {
+            Ok(()) => {}
+            Err(TrySendError::Full(j)) => tracing::warn!(
+                target: "clip",
+                "broker queue full ({CLIP_CHAN_CAP} in flight; a destination is not draining); dropping {}",
+                j.what()
+            ),
+            Err(TrySendError::Disconnected(j)) => {
+                tracing::warn!(target: "clip", "broker thread is gone; dropping {}", j.what())
+            }
+        }
     }
 }
 
@@ -1041,6 +1145,7 @@ fn serve_clone(
     app: App,
     encoders: Encoders,
     viewers: Viewers,
+    clips: Arc<ClipBroker>,
     last_sel: Arc<Mutex<Option<String>>>,
 ) {
     let conn = Arc::new(conn);
@@ -1104,18 +1209,21 @@ fn serve_clone(
                     }
                 }
             }
+            // Queued, not fanned out here, for the same reason the viewer reader queues it: this
+            // thread also emits the frame `Ack` the daemon's 1-deep gate waits on, and a
+            // fan-out that stalls on some *other* paused clone would stop this clone's frames.
             Ok((DaemonMsg::ClipboardOffer(o), _)) => {
                 if let Some(id) = clone_id.clone() {
-                    broker_offer(&handle, &viewers, o, &id);
+                    clips.submit(ClipJob::Offer(o, id));
                 }
             }
             Ok((DaemonMsg::ClipboardRequest(r), _)) => {
                 if let Some(id) = clone_id.clone() {
-                    broker_request(&handle, &viewers, r, &id);
+                    clips.submit(ClipJob::Request(r, id));
                 }
             }
             Ok((DaemonMsg::ClipboardData(d), _)) => {
-                broker_data(&handle, &viewers, d);
+                clips.submit(ClipJob::Data(d));
             }
             Ok((DaemonMsg::Cursor(c), _)) => {
                 if let Some(id) = clone_id.clone() {
@@ -1195,6 +1303,7 @@ fn read_viewer_input(
     app: App,
     viewers: Viewers,
     termplane: Arc<crate::termplane::TermPlane>,
+    clips: Arc<ClipBroker>,
     id: u64,
 ) {
     let src = viewer_src(id);
@@ -1236,11 +1345,14 @@ fn read_viewer_input(
             }
             T_CLIPBOARD => {
                 if let Ok(msg) = serde_json::from_slice::<ClipboardMsg>(&body) {
-                    match msg {
-                        ClipboardMsg::Offer(o) => broker_offer(&handle, &viewers, o, &src),
-                        ClipboardMsg::Request(r) => broker_request(&handle, &viewers, r, &src),
-                        ClipboardMsg::Data(d) => broker_data(&handle, &viewers, d),
-                    }
+                    // Queued, never fanned out here: the fan-out can wait ten seconds on each
+                    // clone that has stopped reading, and this thread is the only one reading
+                    // the operator's input. See [`ClipBroker`].
+                    clips.submit(match msg {
+                        ClipboardMsg::Offer(o) => ClipJob::Offer(o, src.clone()),
+                        ClipboardMsg::Request(r) => ClipJob::Request(r, src.clone()),
+                        ClipboardMsg::Data(d) => ClipJob::Data(d),
+                    });
                 }
             }
             T_FORWARD_STATUS => {
@@ -1699,6 +1811,114 @@ mod tests {
         assert_eq!(viewer_src_id(&s), Some(42));
         assert_eq!(viewer_src_id("some-clone-host"), None);
         assert_eq!(viewer_src_id("\0viewer:notanum"), None);
+    }
+
+    /// The clipboard fan-out must never park the viewer's input reader.
+    ///
+    /// `read_viewer_input` is the SOLE reader of the viewer socket and also owns that viewer's
+    /// teardown, and it used to run the broker fan-out inline. [`Conn::send`] waits up to
+    /// `CHUNKED_SEND_TIMEOUT` (10 s) per destination once a payload chunks, and a paused clone
+    /// keeps its socket open while never draining it — so one pasted image stopped the
+    /// operator's input for 10 s per stalled destination while video kept streaming. Measured
+    /// live: viewer→server Send-Q frozen at a constant byte count for 30+ s with Recv-Q 0, i.e.
+    /// the server had stopped reading its end.
+    ///
+    /// The wedge here is the real one, not a mock: an accepted clone-daemon socket nobody reads
+    /// from, and a clipboard payload well past `CHUNK_BYTES` so the send has to wait for room.
+    /// The proof is a *later* frame on the same viewer socket taking effect well inside the 10 s
+    /// that one wedged destination burns.
+    #[tokio::test]
+    async fn a_wedged_clipboard_destination_does_not_stall_viewer_input() {
+        use wire::forward::{ForwardState, ForwardStatusMsg};
+
+        // A connected clone that never reads: a paused clone, whose socket stays open while its
+        // processes are frozen. `_wedged` is deliberately never drained.
+        let (_wedged, conn) = accepted_conn("clip-wedge");
+        let handle = Arc::new(MediaHandle::default());
+        handle.insert_conn_for_test("wedged", conn);
+        // It is the one waiting on this transfer, so the fan-out addresses it and nobody else.
+        handle
+            .clip
+            .lock()
+            .unwrap()
+            .pending
+            .insert((7, "image/png".into()), vec!["wedged".into()]);
+
+        let app = App::test_app();
+        let viewers: Viewers = Arc::new(Mutex::new(HashMap::new()));
+        let termplane = Arc::new(crate::termplane::TermPlane::new(
+            app.clone(),
+            viewers.clone(),
+            tokio::runtime::Handle::current(),
+        ));
+        let (_seed, mut status) = app.forwards.subscribe();
+
+        // A real viewer socket, read by the real reader loop on its own thread, as port 1 runs it.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut viewer = TcpStream::connect(addr).unwrap();
+        let server_side = listener.accept().unwrap().0;
+        {
+            let (app, viewers) = (app.clone(), viewers.clone());
+            let clips = ClipBroker::start(handle.clone(), viewers.clone());
+            std::thread::spawn(move || {
+                read_viewer_input(server_side, handle, app, viewers, termplane, clips, 1)
+            });
+        }
+
+        // Past CHUNK_BYTES (64 KiB) several times over, so the send to the wedged clone chunks
+        // and has to wait on a peer that will never drain.
+        let data = ClipboardData {
+            serial: 7,
+            mime_type: "image/png".into(),
+            bytes: vec![0xAB; 1 << 20],
+        };
+        viewer.write_all(&frame_json(T_CLIPBOARD, &ClipboardMsg::Data(data)).unwrap()).unwrap();
+        // ...and then the next thing the operator does. Any tag proves the point; this one has
+        // an observable effect that needs no clone selected.
+        let next = ForwardStatusMsg {
+            host_id: "h".into(),
+            id: "f8080".into(),
+            state: ForwardState::Listening,
+            error: None,
+        };
+        viewer.write_all(&frame_json(T_FORWARD_STATUS, &next).unwrap()).unwrap();
+
+        // Three seconds is far longer than a healthy reader needs and far shorter than the 10 s
+        // a single wedged destination burns.
+        let got = tokio::time::timeout(std::time::Duration::from_secs(3), status.recv()).await;
+        assert!(
+            matches!(&got, Ok(Ok(s)) if s.contains("f8080")),
+            "the viewer's next frame went unread while a clipboard destination was wedged \
+             (got {got:?}): the clipboard fan-out is blocking read_viewer_input"
+        );
+    }
+
+    /// The same rule for the clone reader, which has no runtime test of its own: that thread
+    /// emits the frame `Ack` a daemon's 1-deep gate waits on, so a fan-out stalling on some
+    /// *other* paused clone would stop this clone's frames. Guards the source rather than the
+    /// behaviour — driving `serve_clone` needs a live daemon handshake — so it proves only that
+    /// the clipboard arms queue instead of fanning out, not that the queue is bounded.
+    #[test]
+    fn the_clone_reader_queues_clipboard_instead_of_fanning_it_out() {
+        let src = include_str!("mediaplane.rs");
+        let body = src
+            .split_once("fn serve_clone(")
+            .expect("serve_clone present")
+            .1
+            .split_once("\nfn teardown_if_current(")
+            .expect("serve_clone ends before the next item")
+            .0;
+        assert!(
+            body.contains("clips.submit(ClipJob::Data(d))"),
+            "the clone reader must hand clipboard data to the broker thread"
+        );
+        for inline in ["broker_offer(", "broker_request(", "broker_data("] {
+            assert!(
+                !body.contains(inline),
+                "serve_clone calls {inline} inline: one paused clone then blocks this clone's Acks"
+            );
+        }
     }
 
     #[test]
